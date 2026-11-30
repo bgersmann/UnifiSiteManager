@@ -1,3 +1,4 @@
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <script src="/icons.js"></script>
 <style>
@@ -82,6 +83,10 @@
     .wan .isp { flex: 1 1 auto; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .wan .ip { flex: none; color: var(--muted); }
     .wan .state { flex: none; white-space: nowrap; color: var(--muted); }
+    /* A WAN with metrics can be tapped to show its latency; the shown one is highlighted. */
+    .wan[data-wan] { cursor: pointer; }
+    .wan.sel { background: var(--track); border-radius: 6px; border-top-color: transparent; margin: 0 -6px; padding-left: 6px; padding-right: 6px; }
+    .wan.sel + .wan { border-top-color: transparent; }
     .chip { font-size: .86em; padding: 1px 7px; border-radius: 10px; background: var(--accent-color); color: var(--on-accent); white-space: nowrap; }
     .txtwarn { color: var(--warn-text) !important; }
     .txterr { color: var(--err-text) !important; }
@@ -133,11 +138,32 @@
     const STALE_AFTER = 1800;
     const RANGES = [[1, '1h'], [6, '6h'], [24, '24h']];
     let rangeHours = 24;
+    // WAN whose metrics are shown; null follows the active WAN.
+    let selectedWan = null;
+
+    // Metrics per WAN; a state from an older module version holds one list for the active WAN.
+    function histories() {
+        const history = state.history;
+        if (Array.isArray(history)) {
+            return history.length ? { [state.activeWan || 'WAN']: history } : {};
+        }
+        return history && typeof history === 'object' ? history : {};
+    }
+    function shownWan() {
+        const all = histories();
+        if (selectedWan !== null && all[selectedWan]) {
+            return selectedWan;
+        }
+        if (has(state.activeWan) && all[state.activeWan]) {
+            return state.activeWan;
+        }
+        return Object.keys(all)[0] ?? null;
+    }
 
     const kpi = (value, unit, label, level = '') => `<div class="kpi ${level ? `${level}-v` : ''}"><div class="v">${value}<small> ${E(unit)}</small></div><div class="l">${E(label)}</div></div>`;
 
     function pointsInRange() {
-        const history = state.history || [];
+        const history = histories()[shownWan()] || [];
         if (!history.length) {
             return [];
         }
@@ -153,7 +179,8 @@
         const peak = Math.max(...points.map((p) => p[2]));
         const mean = points.reduce((sum, p) => sum + p[1], 0) / points.length;
         const loss = points.some((p) => p[3] > 0 || p[4] > 0);
-        return `<span><s class="sw-line"></s>${E(T('Avg'))} ${num(mean)} ms</span>
+        const several = Object.keys(histories()).length > 1;
+        return `${several ? `<span class="now">${E(shownWan())}</span>` : ''}<span><s class="sw-line"></s>${E(T('Avg'))} ${num(mean)} ms</span>
             <span class="wide-only"><s class="sw-band"></s>${E(T('Max'))} ${num(peak)} ms</span>
             ${loss ? `<span class="wide-only"><s class="sw-tick"></s>${E(T('Loss'))}</span>` : ''}`;
     }
@@ -172,8 +199,13 @@
             return;
         }
         clearSelection();
-        const history = state.history || [];
+        const all = histories();
+        const wanShown = shownWan();
+        const history = all[wanShown] || [];
         const last = history.length ? history[history.length - 1] : null;
+        // Uptime of the shown WAN; older states only have the uptime of the active WAN.
+        const uptime = last && has(last[5]) ? last[5] : (wanShown === state.activeWan ? state.uptime : null);
+        const several = Object.keys(all).length > 1;
         const stale = has(state.time) && Date.now() / 1000 - state.time > STALE_AFTER;
         const failed = state.metricsError || state.siteError;
         const status = headStatus(stale);
@@ -185,7 +217,9 @@
                 : active ? `<span class="chip">${E(T('active'))}</span>`
                 : has(w.uptime) ? `<span class="state">${num(w.uptime)} %</span>` : '';
             const dot = !w.up ? 'err' : w.issues > 0 ? 'warn' : 'ok';
-            return `<div class="wan" data-p="3"><span class="dot ${dot}"></span><span class="n">${E(w.name)}</span><span class="isp">${E(w.isp)}</span><span class="ip roomy-only">${E(w.ip)}</span>${stateText}</div>`;
+            const pick = several && all[w.name] ? ` data-wan="${E(w.name)}"` : '';
+            const sel = pick && w.name === wanShown ? ' sel' : '';
+            return `<div class="wan${sel}" data-p="3"${pick}><span class="dot ${dot}"></span><span class="n">${E(w.name)}</span><span class="isp">${E(w.isp)}</span><span class="ip roomy-only">${E(w.ip)}</span>${stateText}</div>`;
         }).join('');
 
         const foot = [];
@@ -212,7 +246,7 @@
                 ${kpi(last ? num(last[1]) : '–', 'ms', T('Latency'), last ? latencyLevel(last[1]) : '')}
                 <div class="kpi wide-only ${last ? `${latencyLevel(last[2])}-v` : ''}"><div class="v">${last ? num(last[2]) : '–'}<small> ms</small></div><div class="l">${E(T('Max'))}</div></div>
                 ${kpi(last ? num(last[3]) : '–', '%', T('Loss'), last ? lossLevel(last[3]) : '')}
-                <div class="kpi wide-only ${has(state.uptime) ? `${uptimeLevel(state.uptime)}-v` : ''}"><div class="v">${has(state.uptime) ? num(state.uptime) : '–'}<small> %</small></div><div class="l">${E(T('Uptime'))}</div></div>
+                <div class="kpi wide-only ${has(uptime) ? `${uptimeLevel(uptime)}-v` : ''}"><div class="v">${has(uptime) ? num(uptime) : '–'}<small> %</small></div><div class="l">${E(T('Uptime'))}</div></div>
             </div>
             <div class="bar" data-p="5"><div class="readout" id="readout">${legendHTML()}</div><div class="ranges">${RANGES.map(([hours, label]) => `<button class="range ${hours === rangeHours ? 'on' : ''}" data-range="${hours}">${label}</button>`).join('')}</div></div>
             <div class="chart" id="chart"></div>
@@ -350,6 +384,12 @@
         const button = event.target.closest('[data-range]');
         if (button) {
             rangeHours = Number(button.dataset.range);
+            render();
+            return;
+        }
+        const wanRow = event.target.closest('[data-wan]');
+        if (wanRow) {
+            selectedWan = wanRow.dataset.wan;
             render();
         }
     });

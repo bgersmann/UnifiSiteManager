@@ -51,11 +51,11 @@ WLAN TX-Wiederholungen | Float | in %
 \<WAN\> ISP, IP, Uptime, Port | | Status je WAN
 \<WAN\> Avg/Max Latency, Downtime, Packetloss | | Metriken je WAN
 
-Die API liefert die Metriken nur für das gerade genutzte WAN und ohne dessen Namen. Das Modul ordnet sie über die ASN des Providers zu. Ein WAN im Standby behält daher seine letzten Werte. Nutzen mehrere WANs denselben Provider, zählt das WAN mit der höchsten Failover-Priorität.
+Neuere Konsolen (z. B. UniFi Network 11.1) liefern die Metriken je WAN (`wan`, `wan3`, …). Sie werden direkt dem gleichnamigen WAN zugeordnet, auch im Standby. Das aktive WAN ergibt sich dann aus dem Provider, den die Site laut `/v1/sites` gerade nutzt; die Gesamtwerte (Average/Max Latency, Packetloss, Uptime, Ausfallzeit, ISP-Geschwindigkeit) stammen vom aktiven WAN. Ältere Konsolen liefern nur einen Block für das gerade genutzte WAN ohne dessen Namen. Dann ordnet das Modul ihn über die ASN des Providers zu, und ein WAN im Standby behält seine letzten Werte. Nutzen mehrere WANs denselben Provider, zählt das WAN mit der höchsten Failover-Priorität.
 
 ### 5. Visualisierung
 
-Die Kachel zeigt die aktuellen Werte, den Latenzverlauf (1, 6 oder 24 Stunden), die WANs und die Kennzahlen der Site. Sie passt sich der Kachelgröße an. Beim Zeigen oder Tippen auf den Verlauf erscheinen die Werte des jeweiligen Zeitraums. Striche auf der Grundlinie markieren Paketverlust (gelb) sowie Ausfälle und Verlust ab 5 % (rot).
+Die Kachel zeigt die aktuellen Werte, den Latenzverlauf (1, 6 oder 24 Stunden), die WANs und die Kennzahlen der Site. Zunächst erscheinen die Werte des aktiven WAN; liefert die Konsole Metriken je WAN, zeigt ein Tipp auf ein WAN dessen Werte und Verlauf. Sie passt sich der Kachelgröße an. Beim Zeigen oder Tippen auf den Verlauf erscheinen die Werte des jeweiligen Zeitraums. Striche auf der Grundlinie markieren Paketverlust (gelb) sowie Ausfälle und Verlust ab 5 % (rot).
 
 ### 6. PHP-Befehlsreferenz
 

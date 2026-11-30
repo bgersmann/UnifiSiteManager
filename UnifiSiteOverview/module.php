@@ -281,9 +281,9 @@ require_once __DIR__ . '/../libs/UnifiTile.php';
 		}
 
 		/**
-		 * The API reports the metrics of one period for the WAN in use, without its name. The name
-		 * follows from the ASN of the provider; with the same provider on several WANs the one with
-		 * the highest failover priority is taken.
+		 * Older consoles report the metrics of one period only for the WAN in use, without its name.
+		 * The name follows from the ASN of the provider; with the same provider on several WANs the
+		 * one with the highest failover priority is taken.
 		 */
 		private function getWanNameForMetrics(array $wanMetrics, array $siteWans): ?string
 		{
@@ -308,8 +308,52 @@ require_once __DIR__ . '/../libs/UnifiTile.php';
 			return $best;
 		}
 
+		/**
+		 * Newer consoles (e.g. Network 11.1) report one block per WAN: "wan" for WAN, "wan3" for WAN3
+		 * and so on. Such a block belongs to its WAN directly, also when that WAN is on standby.
+		 */
+		private function hasMetricsPerWan(array $periodData): bool
+		{
+			foreach (array_keys($periodData) as $key) {
+				if (preg_match('/^wan\d+$/i', (string) $key) && is_array($periodData[$key])) {
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		/**
+		 * The WAN in use. With one metrics block per WAN the block "wan" is simply the first WAN, so
+		 * the provider the site currently uses (ispInfo of /sites) decides. Otherwise the only block
+		 * "wan" is the WAN in use and its provider decides.
+		 */
+		private function getActiveWanName(array $site, array $periodData): ?string
+		{
+			$siteWans = $site['statistics']['wans'] ?? [];
+			$siteWans = is_array($siteWans) ? $siteWans : [];
+
+			if (!$this->hasMetricsPerWan($periodData)) {
+				$wanMetrics = $periodData['wan'] ?? null;
+				return is_array($wanMetrics) ? $this->getWanNameForMetrics($wanMetrics, $siteWans) : null;
+			}
+
+			$asn = (string) ($site['statistics']['ispInfo']['asn'] ?? '');
+			return $asn !== '' ? $this->getWanNameForMetrics(['ispAsn' => $asn], $siteWans) : null;
+		}
+
 		private function getWanMetricFromPeriodData(array $periodData, string $wanName, array $siteWans): array
 		{
+			if ($this->hasMetricsPerWan($periodData)) {
+				foreach ($periodData as $key => $metrics) {
+					if (strcasecmp((string) $key, $wanName) === 0 && is_array($metrics)) {
+						return $metrics;
+					}
+				}
+
+				return [];
+			}
+
 			$wanMetrics = $periodData['wan'] ?? null;
 			if (!is_array($wanMetrics) || $this->getWanNameForMetrics($wanMetrics, $siteWans) !== $wanName) {
 				return [];
@@ -441,7 +485,14 @@ require_once __DIR__ . '/../libs/UnifiTile.php';
 				$this->SetStatus( 201 );
 				return null;
 			}
+			// After a 429 the API names the wait time in Retry-After; requests before that are refused anyway.
+			$retryAt = (int) $this->GetBuffer('RetryAt');
+			if ($retryAt > time()) {
+				$this->SendDebug("UnifiSiteApi", "Rate limit: no request before " . date('H:i:s', $retryAt) . " (" . $endpoint . ")", 0);
+				return null;
+			}
 			$headers = [ 'X-API-Key: '.$APIKey, 'Accept: application/json' ];
+			$retryAfter = 0;
 			$ch = curl_init();
 			curl_setopt( $ch, CURLOPT_URL, 'https://api.ui.com/v1'.$endpoint );
 			if ($postData !== null) {
@@ -453,6 +504,12 @@ require_once __DIR__ . '/../libs/UnifiTile.php';
 			curl_setopt( $ch, CURLOPT_CONNECTTIMEOUT, 5 );
 			curl_setopt( $ch, CURLOPT_TIMEOUT, 20 );
 			curl_setopt( $ch, CURLOPT_HTTPHEADER, $headers );
+			curl_setopt( $ch, CURLOPT_HEADERFUNCTION, function ($curl, string $header) use (&$retryAfter): int {
+				if (stripos($header, 'Retry-After:') === 0) {
+					$retryAfter = (int) ceil((float) trim(substr($header, 12)));
+				}
+				return strlen($header);
+			} );
 			$RawData = curl_exec( $ch );
 			$httpCode = (int) curl_getinfo( $ch, CURLINFO_HTTP_CODE );
 			if ($RawData === false) {
@@ -464,7 +521,13 @@ require_once __DIR__ . '/../libs/UnifiTile.php';
 			curl_close( $ch );
 			$JSONData = json_decode( (string) $RawData, true );
 			if ($httpCode !== 200 || !is_array($JSONData)) {
-				$this->SendDebug("UnifiSiteApi", "HTTP " . $httpCode . " " . $endpoint . ": " . substr((string) $RawData, 0, 500), 0);
+				// Error format of the API: code, httpStatusCode, message and traceId (for support requests).
+				$this->SendDebug("UnifiSiteApi", "HTTP " . $httpCode . " " . $endpoint . ": " . (is_array($JSONData)
+					? ($JSONData['code'] ?? '') . " " . ($JSONData['message'] ?? '') . " (traceId " . ($JSONData['traceId'] ?? '-') . ")"
+					: substr((string) $RawData, 0, 500)), 0);
+				if ($httpCode === 429) {
+					$this->SetBuffer('RetryAt', (string) (time() + ($retryAfter > 0 ? $retryAfter : 60)));
+				}
 				$this->SetStatus( in_array($httpCode, [400, 401, 403, 404, 429, 500, 502], true) ? $httpCode : 201 );
 				return null;
 			}
@@ -481,7 +544,8 @@ require_once __DIR__ . '/../libs/UnifiTile.php';
 			$entries = [];
 			$next = '';
 			do {
-				$data = $this->apiRequest($endpoint . ($next === '' ? '' : '?nextToken=' . rawurlencode($next)));
+				// 500 is the largest page size of the API.
+				$data = $this->apiRequest($endpoint . '?pageSize=500' . ($next === '' ? '' : '&nextToken=' . rawurlencode($next)));
 				if ($data === null || !isset($data['data']) || !is_array($data['data'])) {
 					return null;
 				}
@@ -518,6 +582,10 @@ require_once __DIR__ . '/../libs/UnifiTile.php';
 				$this->TileUpdate(['metricsError' => true]);
 				return;
 			}
+			if (($data['data']['status'] ?? '') !== '') {
+				// e.g. "partialSuccess": the site is not accessible with this API key.
+				$this->SendDebug("UnifiSiteApi", "Metrics: " . $data['data']['status'] . " " . ($data['data']['message'] ?? ''), 0);
+			}
 
 			$periods = [];
 			foreach ($data['data']['metrics'] as $entry) {
@@ -527,12 +595,20 @@ require_once __DIR__ . '/../libs/UnifiTile.php';
 			}
 			if (count($periods) === 0) {
 				// The console is not sending any metrics right now, which is no error of the API.
-				$this->TileUpdate(['metricsError' => false, 'history' => []]);
+				$this->TileUpdate(['metricsError' => false, 'history' => new stdClass()]);
 				return;
 			}
 
 			$siteWans = $this->getSiteWans();
 			$enabledWANs = $this->getEnabledWANNames() ?? [];
+
+			$lastPeriod = end($periods);
+			$periodData = (isset($lastPeriod['data']) && is_array($lastPeriod['data'])) ? $lastPeriod['data'] : [];
+			$perWan = $this->hasMetricsPerWan($periodData);
+			$activeWAN = $this->getActiveWanName($site, $periodData);
+			// The values of the site are those of the WAN in use. With one block per WAN this is the
+			// block of the active WAN, otherwise the only block "wan".
+			$siteWanName = ($perWan && $activeWAN !== null) ? $activeWAN : null;
 
 			// The archive only gets the last hour, the 24 hours are for the chart of the tile.
 			$archiveFrom = time() - self::ARCHIVE_WINDOW;
@@ -544,7 +620,7 @@ require_once __DIR__ . '/../libs/UnifiTile.php';
 				'maxLatency' => 'maxms',
 				'packetLoss' => 'PacketLoss',
 				'uptime' => 'Uptime'
-			]);
+			], $siteWanName, $siteWans);
 			foreach ($enabledWANs as $wanName) {
 				$suffix = $this->sanitizeIdent($wanName);
 				$this->archivePeriodMetrics($recent, [
@@ -555,9 +631,9 @@ require_once __DIR__ . '/../libs/UnifiTile.php';
 				], $wanName, $siteWans);
 			}
 
-			$lastPeriod = end($periods);
-			$periodData = (isset($lastPeriod['data']) && is_array($lastPeriod['data'])) ? $lastPeriod['data'] : [];
-			$wanMetrics = (isset($periodData['wan']) && is_array($periodData['wan'])) ? $periodData['wan'] : [];
+			$wanMetrics = $siteWanName !== null
+				? $this->getWanMetricFromPeriodData($periodData, $siteWanName, $siteWans)
+				: ((isset($periodData['wan']) && is_array($periodData['wan'])) ? $periodData['wan'] : []);
 			$lastTime = $this->getMetricTimestamp((string) $lastPeriod['metricTime']);
 			$this->SetValue('LastUpdate', $lastTime);
 			foreach (['avgLatency' => 'AVGms', 'maxLatency' => 'maxms', 'packetLoss' => 'PacketLoss', 'uptime' => 'Uptime', 'downtime' => 'Downtime'] as $metric => $ident) {
@@ -572,7 +648,6 @@ require_once __DIR__ . '/../libs/UnifiTile.php';
 				$this->SetValue('ISPUpload', $wanMetrics['upload_kbps'] / 1000);
 			}
 
-			$activeWAN = $this->getWanNameForMetrics($wanMetrics, $siteWans);
 			$this->SetValue('ActiveWAN', $activeWAN ?? '');
 
 			foreach ($enabledWANs as $wanName) {
@@ -585,20 +660,28 @@ require_once __DIR__ . '/../libs/UnifiTile.php';
 				}
 			}
 
-			// Time, average and maximum latency, packet loss and downtime of each period.
+			// Per WAN: time, average and maximum latency, packet loss, downtime and uptime of each period.
+			$tileWanNames = count($enabledWANs) > 0 ? $enabledWANs : (count($siteWans) > 0 ? array_map('strval', array_keys($siteWans)) : ['WAN']);
 			$history = [];
-			foreach ($periods as $period) {
-				$wan = $period['data']['wan'] ?? null;
-				if (!is_array($wan) || !isset($period['metricTime'], $wan['avgLatency'])) {
-					continue;
+			foreach ($tileWanNames as $wanName) {
+				$rows = [];
+				foreach ($periods as $period) {
+					$wan = (isset($period['data']) && is_array($period['data'])) ? $this->getWanMetricFromPeriodData($period['data'], $wanName, $siteWans) : [];
+					if (!isset($period['metricTime'], $wan['avgLatency'])) {
+						continue;
+					}
+					$rows[] = [
+						$this->getMetricTimestamp((string) $period['metricTime']),
+						(int) round((float) $wan['avgLatency']),
+						(int) round((float) ($wan['maxLatency'] ?? $wan['avgLatency'])),
+						(int) round((float) ($wan['packetLoss'] ?? 0)),
+						(int) round((float) ($wan['downtime'] ?? 0)),
+						isset($wan['uptime']) ? (float) $wan['uptime'] : null
+					];
 				}
-				$history[] = [
-					$this->getMetricTimestamp((string) $period['metricTime']),
-					(int) round((float) $wan['avgLatency']),
-					(int) round((float) ($wan['maxLatency'] ?? $wan['avgLatency'])),
-					(int) round((float) ($wan['packetLoss'] ?? 0)),
-					(int) round((float) ($wan['downtime'] ?? 0))
-				];
+				if (count($rows) > 0) {
+					$history[$wanName] = $rows;
+				}
 			}
 
 			$this->TileUpdate([
@@ -606,7 +689,8 @@ require_once __DIR__ . '/../libs/UnifiTile.php';
 				'time'         => $lastTime,
 				'activeWan'    => $activeWAN,
 				'uptime'       => $wanMetrics['uptime'] ?? null,
-				'history'      => $history
+				// An empty object instead of an empty list, so that the tile always gets a map of WANs.
+				'history'      => count($history) > 0 ? $history : new stdClass()
 			]);
 		}
 
